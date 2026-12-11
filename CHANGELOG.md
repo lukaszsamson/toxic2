@@ -13,6 +13,11 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- Semantic tokens: a bare identifier piped into (`value |> normalize`) is a `function`, not a `variable`.
+- Semantic tokens: names inside `@spec`/`@callback`/`@type` are classified in typespec context (`type` for type references, `variable` for type variables and annotated argument names); guarded specs keep their `typespec` subject.
+- Semantic tokens: `defimpl` no longer marks the protocol as a definition; all base segments of a multi alias are `namespace`.
+- Semantic tokens: the `variable` gate is applied per statement in nested bodies, so one syntax error no longer strips variables from the whole module.
+- Semantic tokens: documented that columns are counted in grapheme clusters.
 - Lexer: on Elixir 1.21, report a missing opening delimiter for bare sigils at end of input.
 - Parser: match Elixir 1.21 unary precedence around `do` blocks and preserve membership chains
   and block metadata in the lowered AST.

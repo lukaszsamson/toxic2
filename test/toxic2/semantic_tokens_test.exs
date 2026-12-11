@@ -229,6 +229,125 @@ defmodule Toxic2.SemanticTokensTest do
     end
   end
 
+  describe "pipes" do
+    test "a bare identifier piped into is a function, with or without parens" do
+      assert {:function, "normalize"} in marks("value |> normalize")
+      assert {:function, "normalize"} in marks("value |> normalize()")
+      assert {:variable, "value"} in marks("value |> normalize")
+    end
+
+    test "every bare stage of a pipe chain is a function" do
+      m = marks("a |> b |> c")
+      assert {:variable, "a"} in m
+      assert {:function, "b"} in m
+      assert {:function, "c"} in m
+    end
+
+    test "other operators keep the variable role" do
+      assert {:variable, "b"} in marks("a <> b")
+      assert {:variable, "b"} in marks("a | b")
+    end
+  end
+
+  describe "defimpl" do
+    test "the protocol is a reference, not a definition" do
+      toks = full("defimpl String.Chars, for: User do\nend")
+      assert {1, 9, 1, 15, :namespace, []} in toks
+      assert {1, 16, 1, 21, :class, []} in toks
+      refute Enum.any?(toks, fn {_, _, _, _, _, mods} -> :definition in mods end)
+    end
+
+    test "defprotocol still defines" do
+      assert Enum.any?(
+               full("defprotocol P do\nend"),
+               &match?({1, 13, 1, 14, :class, [:definition]}, &1)
+             )
+    end
+  end
+
+  describe "multi alias" do
+    test "all segments of the base are namespaces" do
+      m = marks("alias Foo.Bar.{Baz, Qux.Quux}")
+      assert {:namespace, "Foo"} in m
+      assert {:namespace, "Bar"} in m
+      assert {:class, "Baz"} in m
+      assert {:namespace, "Qux"} in m
+      assert {:class, "Quux"} in m
+    end
+  end
+
+  describe "typespec context" do
+    test "type references are types, not functions or variables" do
+      m = marks("@spec foo(integer(), opts :: keyword) :: String.t() | atom")
+      assert {:typespec, "foo"} in m
+      assert {:type, "integer"} in m
+      assert {:variable, "opts"} in m
+      assert {:type, "keyword"} in m
+      assert {:type, "t"} in m
+      assert {:type, "atom"} in m
+      refute Enum.any?(m, &match?({:function, _}, &1))
+      refute Enum.any?(m, &match?({:method, _}, &1))
+    end
+
+    test "both uses of a type in a spec are types" do
+      assert [{:type, "integer"}, {:type, "integer"}] =
+               marks("@spec foo(integer()) :: integer()")
+               |> Enum.filter(&(elem(&1, 1) == "integer"))
+    end
+
+    test "guarded spec: subject is still typespec, constrained names are variables" do
+      m = marks("@spec foo(a) :: [a] when a: term")
+      assert {:typespec, "foo"} in m
+
+      assert [{:variable, "a"}, {:variable, "a"}] =
+               Enum.filter(m, &(elem(&1, 1) == "a" and elem(&1, 0) != :property))
+
+      assert {:type, "term"} in m
+    end
+
+    test "type parameters are variables in the definition" do
+      m = marks("@type t(a) :: {a, list(a)} | nil")
+      assert [{:type, "t"} | _] = Enum.filter(m, &(elem(&1, 1) == "t"))
+      assert Enum.count(m, &(&1 == {:variable, "a"})) == 3
+      assert {:type, "list"} in m
+    end
+
+    test "callbacks and struct types" do
+      assert {:typespec, "init"} in marks("@callback init(term) :: {:ok, state :: term}")
+      assert {:variable, "state"} in marks("@callback init(term) :: {:ok, state :: term}")
+      m = marks("@opaque t :: %__MODULE__{a: integer}")
+      assert {:type, "integer"} in m
+      assert {:variable, "__MODULE__"} in m
+    end
+
+    test "non-typespec attributes are unaffected" do
+      assert {:variable, "x"} in marks("@foo bar(x)")
+      assert {:function, "bar"} in marks("@foo bar(x)")
+    end
+  end
+
+  describe "columns" do
+    test "columns count grapheme clusters, like the Elixir tokenizer" do
+      # expected columns are the ones the Elixir tokenizer reports
+      for {src, expected} <- [
+            {~S(x = "👩‍💻" <> y), [12]},
+            {"x = \"e\u0301\" <> y", [12]},
+            {"x = \"e\u0301\" <> y <> z", [12, 17]}
+          ] do
+        assert expected == for({1, c, _, _, :variable, _} <- tl(full(src)), do: c)
+      end
+    end
+  end
+
+  describe "the variable gate is per statement in nested bodies" do
+    test "an error in one function does not strip variables from another" do
+      toks = full("defmodule A do\n  def f(a) do\n    c = a +\n  end\n\n  def g(z), do: z\nend\n")
+      assert {6, 9, 6, 10, :variable, []} in toks
+      assert {6, 17, 6, 18, :variable, []} in toks
+      refute Enum.any?(toks, &match?({3, _, _, _, :variable, _}, &1))
+    end
+  end
+
   describe "totality and invariants" do
     test "never raises on malformed input" do
       for src <- ["", "(((", "@", "def", "~", "%{", "fn ->", "\"unterminated"] do

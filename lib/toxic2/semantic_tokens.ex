@@ -4,7 +4,7 @@ defmodule Toxic2.SemanticTokens do
 
   Produces a **sparse, name-level** stream of classified spans on top of toxic2's tokens + green
   CST. The editor layer (e.g. ElixirLS) maps the `type`/`modifiers` atoms to a legend, converts
-  the codepoint columns to the negotiated position encoding (UTF-16), and delta-encodes. This
+  the grapheme columns to the negotiated position encoding (UTF-16), and delta-encodes. This
   module deliberately emits nothing for structural tokens (operators, delimiters, control
   keywords, comments, string/sigil interiors) — TextMate keeps those.
 
@@ -96,8 +96,8 @@ defmodule Toxic2.SemanticTokens do
 
   @doc """
   Classify `source` into source-ordered, single-line semantic spans
-  `{start_line, start_col, end_line, end_col, type, modifiers}` (1-based codepoint columns,
-  end-exclusive). Tolerant: never raises (inherits toxic2's totality).
+  `{start_line, start_col, end_line, end_col, type, modifiers}` (1-based columns counted in
+  grapheme clusters, like the Elixir tokenizer does, end-exclusive). Tolerant: never raises (inherits toxic2's totality).
   """
   @spec tokens(binary(), keyword()) :: [token()]
   def tokens(source, opts \\ []) when is_binary(source) do
@@ -116,7 +116,10 @@ defmodule Toxic2.SemanticTokens do
 
   # Top-level statements: the `variable` gate is per-statement — a statement with any error
   # suppresses all of its `variable` highlighting (mid-edit safety).
-  defp walk({:node, :expr_list, _sp, ch, _f, _d}, _clean, view, acc) do
+  # Block bodies (`do`/`fn`/clause bodies) are statement lists too: gate each statement on its
+  # own, so one error does not strip `variable` from every other statement of the enclosing module.
+  defp walk({:node, kind, _sp, ch, _f, _d}, _clean, view, acc)
+       when kind in [:expr_list, :do_body, :stab_body] do
     Enum.reduce(ch, acc, fn child, acc -> walk(child, not CST.has_error?(child), view, acc) end)
   end
 
@@ -151,6 +154,9 @@ defmodule Toxic2.SemanticTokens do
     acc =
       case leaf_id(callee, view) do
         {ci, v} when v in @def_family -> mark_def_target(args, v, view, skip(acc, ci))
+        # `defimpl Proto, for: Type` references an existing protocol: no `definition` here, the
+        # generic alias rule colors it.
+        {ci, "defimpl"} -> skip(acc, ci)
         {ci, v} when v in @module_def -> mark_module_target(args, view, skip(acc, ci))
         # directives (`alias`/`import`/…) and control forms (`if`/`case`/…): emit nothing for the
         # callee — TextMate's keyword scope is correct and richer. `:skip` blocks the `variable`
@@ -173,6 +179,20 @@ defmodule Toxic2.SemanticTokens do
       {i, _v} -> Map.put_new(acc, i, {remote_member_type(base, args, view, i), []})
       nil -> acc
     end
+  end
+
+  # `value |> normalize` — a bare identifier piped into is a call, not a variable.
+  defp node_roles(:binary_op, [_lhs, {:token, oi, _of, _od}, {:token, ri, _rf, _rd}], view, acc) do
+    if Tokens.kind(view, oi) == :arrow_op and Tokens.value(view, oi) == :|> and
+         Tokens.kind(view, ri) == :identifier and
+         Tokens.value(view, ri) not in @control and Tokens.value(view, ri) not in @special_vars,
+       do: Map.put_new(acc, ri, {:function, []}),
+       else: acc
+  end
+
+  # `alias Foo.Bar.{Baz, Qux}` — every segment of the base is a namespace prefix.
+  defp node_roles(:dot_tuple, [{:node, :alias, _sp, ch, _f, _d} | _], view, acc) do
+    ch |> alias_indices(view) |> Enum.reduce(acc, &Map.put_new(&2, &1, {:namespace, []}))
   end
 
   defp node_roles(:alias, ch, view, acc) do
@@ -289,8 +309,11 @@ defmodule Toxic2.SemanticTokens do
 
   defp mark_at(at_index, _rest, _view, acc), do: Map.put_new(acc, at_index, {:attribute, []})
 
-  # `@spec foo(...) :: t` / `@type t :: …` — mark the named subject (function/type), not the `@name`.
+  # `@spec foo(...) :: t` / `@type t :: …` — mark the named subject (function/type), not the
+  # `@name`, then classify the rest of the signature in typespec context.
   defp mark_signature(type, sig, view, acc) do
+    {sig, constraints} = unwrap_when(sig, view)
+
     subject =
       case sig do
         {:node, :binary_op, _sp, [first | _], _f, _d} -> first
@@ -304,8 +327,110 @@ defmodule Toxic2.SemanticTokens do
         _ -> nil
       end
 
-    if idx, do: Map.put_new(acc, idx, {type, [:declaration]}), else: acc
+    acc = if idx, do: Map.put_new(acc, idx, {type, [:declaration]}), else: acc
+
+    # Type variables: the parameters of a `@type t(a)` head and the keys of a spec `when a: var`.
+    vars =
+      MapSet.union(
+        MapSet.new(head_params(type, subject, view)),
+        MapSet.new(constraint_keys(constraints, view))
+      )
+
+    acc = type_roles(sig, false, vars, view, acc)
+    Enum.reduce(constraints, acc, &type_roles(&1, true, vars, view, &2))
   end
+
+  # `foo(a) :: a when a: var` => binary_op[spec, when, kw_list]
+  defp unwrap_when(
+         {:node, :binary_op, _sp, [inner, {:token, i, _f, _d} | rest], _nf, _nd} = sig,
+         view
+       ) do
+    if Tokens.kind(view, i) == :when_op, do: {inner, rest}, else: {sig, []}
+  end
+
+  defp unwrap_when(sig, _view), do: {sig, []}
+
+  defp head_params(:type, {:node, k, _sp, [_name | params], _f, _d}, view)
+       when k in [:call, :np_call] do
+    for {:token, i, _tf, _td} <- params,
+        Tokens.kind(view, i) == :identifier,
+        do: Tokens.value(view, i)
+  end
+
+  defp head_params(_type, _subject, _view), do: []
+
+  defp constraint_keys(constraints, view) do
+    for {:node, :kw_list, _sp, pairs, _f, _d} <- constraints,
+        {:node, :kw_pair, _psp, [{:token, i, _tf, _td} | _], _pf, _pd} <- pairs,
+        Tokens.kind(view, i) == :kw_identifier,
+        do: Tokens.value(view, i)
+  end
+
+  # Typespec context. Names are types unless they are type variables or the name of an annotated
+  # argument (`opts :: keyword`). `nested?` is false only for the signature root, whose `::`
+  # separates the already-marked subject from its definition.
+  defp type_roles(
+         {:node, :binary_op, _sp, [lhs, {:token, oi, _of, _od} | rest], _f, _d},
+         true,
+         vars,
+         view,
+         acc
+       ) do
+    acc =
+      case lhs do
+        {:token, i, _tf, _td} ->
+          if Tokens.kind(view, oi) == :type_op and Tokens.kind(view, i) == :identifier,
+            do: Map.put_new(acc, i, {:variable, []}),
+            else: acc
+
+        _ ->
+          acc
+      end
+
+    Enum.reduce([lhs | rest], acc, &type_roles(&1, true, vars, view, &2))
+  end
+
+  defp type_roles({:node, k, _sp, [callee | args], _f, _d}, _nested?, vars, view, acc)
+       when k in [:call, :np_call] do
+    acc =
+      case leaf_id(callee, view) do
+        {i, v} when v not in ~w(unquote unquote_splicing) -> Map.put_new(acc, i, {:type, []})
+        _ -> acc
+      end
+
+    Enum.reduce(args, acc, &type_roles(&1, true, vars, view, &2))
+  end
+
+  defp type_roles(
+         {:node, :remote_call, _sp, [base, name | args], _f, _d},
+         _nested?,
+         vars,
+         view,
+         acc
+       ) do
+    acc =
+      case leaf_id(name, view) do
+        {i, _v} -> Map.put_new(acc, i, {:type, []})
+        nil -> acc
+      end
+
+    Enum.reduce([base | args], acc, &type_roles(&1, true, vars, view, &2))
+  end
+
+  defp type_roles({:node, _kind, _sp, ch, _f, _d}, _nested?, vars, view, acc) do
+    Enum.reduce(ch, acc, &type_roles(&1, true, vars, view, &2))
+  end
+
+  defp type_roles({:token, i, _f, _d}, _nested?, vars, view, acc) do
+    cond do
+      Tokens.kind(view, i) != :identifier -> acc
+      Tokens.value(view, i) in @special_vars -> acc
+      MapSet.member?(vars, Tokens.value(view, i)) -> Map.put_new(acc, i, {:variable, []})
+      true -> Map.put_new(acc, i, {:type, []})
+    end
+  end
+
+  defp type_roles(_other, _nested?, _vars, _view, acc), do: acc
 
   # `&foo/1` => unary_op[capture_op, binary_op[foo, /, 1]]; mark the captured name.
   defp mark_capture(
