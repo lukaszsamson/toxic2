@@ -216,7 +216,11 @@ defmodule Toxic2.Lexer do
         _ -> :system_limit
       end
 
-    {rev_tokens, rev_notices} = lex(source, 1, 1, [], [], {[], keep_comments?, max_integer_bytes})
+    state =
+      {[], keep_comments?, max_integer_bytes,
+       Keyword.get(opts, :grapheme_identifier_columns, false)}
+
+    {rev_tokens, rev_notices} = lex(source, 1, 1, [], [], state)
     tokens = :lists.reverse(rev_tokens)
 
     # Comments and the `:unicode_name` marker ride the `w` channel alongside lexer warnings; one
@@ -691,13 +695,43 @@ defmodule Toxic2.Lexer do
   end
 
   # --- `}` ends an interpolation (resume the string) OR closes a brace ---
-  defp lex(<<?}, rest::binary>>, line, col, acc, w, {[{:interp, resume} | frames], comments, cap}) do
+  defp lex(
+         <<?}, rest::binary>>,
+         line,
+         col,
+         acc,
+         w,
+         {[{:interp, resume} | frames], comments, cap, graphemes?}
+       ) do
     token = {:end_interpolation, line, col, line, col + 1, nil}
-    resume_interp(resume, rest, line, col + 1, [token | acc], w, {frames, comments, cap})
+
+    resume_interp(
+      resume,
+      rest,
+      line,
+      col + 1,
+      [token | acc],
+      w,
+      {frames, comments, cap, graphemes?}
+    )
   end
 
-  defp lex(<<?}, rest::binary>>, line, col, acc, w, {[:brace | frames], comments, cap}),
-    do: cont(rest, {:"}", line, col, line, col + 1, nil}, acc, w, {frames, comments, cap})
+  defp lex(
+         <<?}, rest::binary>>,
+         line,
+         col,
+         acc,
+         w,
+         {[:brace | frames], comments, cap, graphemes?}
+       ),
+       do:
+         cont(
+           rest,
+           {:"}", line, col, line, col + 1, nil},
+           acc,
+           w,
+           {frames, comments, cap, graphemes?}
+         )
 
   defp lex(<<?}, rest::binary>>, line, col, acc, w, st),
     do: cont(rest, {:"}", line, col, line, col + 1, nil}, acc, w, st)
@@ -970,9 +1004,27 @@ defmodule Toxic2.Lexer do
   # `:identifier` (usable as a name), `:alias` (Module-like), or `:atom` (unicode-uppercase —
   # valid ONLY as an atom name, not a standalone identifier). Columns advance by codepoint count.
 
+  # Parser metadata follows Elixir's codepoint lengths for identifiers. The semantic
+  # token API uses grapheme columns throughout the line. Measure the consumed source
+  # spelling in that mode, since the tokenizer can normalize the returned name.
+  defp unicode_word(bin, st) do
+    case Toxic2.String.Tokenizer.tokenize(bin) do
+      {kind, name, rest, len, ascii?, special} ->
+        {kind, name, rest, identifier_width(bin, rest, len, st), ascii?, special}
+
+      error ->
+        error
+    end
+  end
+
+  defp identifier_width(bin, rest, _len, {_, _, _, true}),
+    do: String.length(binary_part(bin, 0, byte_size(bin) - byte_size(rest)))
+
+  defp identifier_width(_bin, _rest, len, _st), do: len
+
   # Identifier position (start of a word). `:atom`-kind words and tokenizer errors are rejected.
   defp lex_unicode(bin, line, col, acc, w, st) do
-    case Toxic2.String.Tokenizer.tokenize(bin) do
+    case unicode_word(bin, st) do
       {:identifier, name, rest, len, _ascii?, special} ->
         emit_unicode_name(name, rest, len, special, line, col, acc, w, st)
 
@@ -1064,12 +1116,13 @@ defmodule Toxic2.Lexer do
   # Atom-literal position (`:` already at `col`; `wordbin` is one past the colon). Every word
   # kind — including `:atom` (`:Σ`) — is a valid atom name here.
   defp lex_unicode_atom(wordbin, line, col, acc, w, st) do
-    case Toxic2.String.Tokenizer.tokenize(wordbin) do
+    case unicode_word(wordbin, st) do
       {kind, name, rest, len, _ascii?, _special} when kind in [:identifier, :alias, :atom] ->
         cont(rest, {:atom, line, col, line, col + 1 + len, name}, acc, uni_w(name, w), st)
 
       {:error, _reason} ->
         {clen, rest} = ident_run(wordbin)
+        clen = identifier_width(wordbin, rest, clen, st)
         err = LexError.new(:unexpected_token, %{})
         cont(rest, {:error, line, col, line, col + 1 + clen, err}, acc, w, st)
     end
@@ -1079,6 +1132,7 @@ defmodule Toxic2.Lexer do
   # `:error` token and consume the whole identifier-ish run so the lexer makes progress.
   defp unicode_error(bin, line, col, acc, w, st) do
     {clen, rest} = ident_run(bin)
+    clen = identifier_width(bin, rest, clen, st)
     err = LexError.new(:unexpected_token, %{})
     cont(rest, {:error, line, col, line, col + clen, err}, acc, w, st)
   end
@@ -2298,9 +2352,10 @@ defmodule Toxic2.Lexer do
      next_eol_count(after_comment, 0)}
   end
 
-  defp push_terminator({frames, comments, cap}, frame), do: {[frame | frames], comments, cap}
+  defp push_terminator({frames, comments, cap, graphemes?}, frame),
+    do: {[frame | frames], comments, cap, graphemes?}
 
-  defp keep_comments?({_frames, flag, _cap}), do: flag
+  defp keep_comments?({_frames, flag, _cap, _graphemes?}), do: flag
 
   # comment `previous_eol_count` (mirrors Code): the preceding `:eol` run's newline count, 1 at the
   # start of input, else 0.
@@ -2541,7 +2596,7 @@ defmodule Toxic2.Lexer do
     SystemLimitError -> {:error, LexError.new(:float_system_limit)}
   end
 
-  defp read_integer(digits, base, {_frames, _comments, cap}) do
+  defp read_integer(digits, base, {_frames, _comments, cap, _graphemes?}) do
     digits = strip_underscores(digits)
 
     if is_integer(cap) and byte_size(digits) > cap do

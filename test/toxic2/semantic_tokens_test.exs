@@ -236,6 +236,11 @@ defmodule Toxic2.SemanticTokensTest do
       assert {:variable, "value"} in marks("value |> normalize")
     end
 
+    test "a pipe supplies an argument to a remote call on a variable" do
+      assert {:method, "fun"} in marks("value |> target.fun")
+      assert {:property, "fun"} in marks("target.fun")
+    end
+
     test "every bare stage of a pipe chain is a function" do
       m = marks("a |> b |> c")
       assert {:variable, "a"} in m
@@ -299,8 +304,8 @@ defmodule Toxic2.SemanticTokensTest do
       m = marks("@spec foo(a) :: [a] when a: term")
       assert {:typespec, "foo"} in m
 
-      assert [{:variable, "a"}, {:variable, "a"}] =
-               Enum.filter(m, &(elem(&1, 1) == "a" and elem(&1, 0) != :property))
+      assert [{:variable, "a"}, {:variable, "a"}, {:variable, "a"}] =
+               Enum.filter(m, &(elem(&1, 1) == "a"))
 
       assert {:type, "term"} in m
     end
@@ -327,6 +332,14 @@ defmodule Toxic2.SemanticTokensTest do
   end
 
   describe "columns" do
+    test "Unicode identifiers, atoms and keys preserve following grapheme columns" do
+      assert marks("थि = 1; result = थि") ==
+               [variable: "थि", number: "1", variable: "result", variable: "थि"]
+
+      assert marks("[थि: :थि]; result") ==
+               [property: "थि", atom: ":थि", variable: "result"]
+    end
+
     test "columns count grapheme clusters, like the Elixir tokenizer" do
       # expected columns are the ones the Elixir tokenizer reports
       for {src, expected} <- [

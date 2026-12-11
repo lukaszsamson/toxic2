@@ -101,7 +101,9 @@ defmodule Toxic2.SemanticTokens do
   """
   @spec tokens(binary(), keyword()) :: [token()]
   def tokens(source, opts \\ []) when is_binary(source) do
-    {view, _warnings} = Tokens.from_source(source, opts)
+    {view, _warnings} =
+      Tokens.from_source(source, Keyword.put(opts, :grapheme_identifier_columns, true))
+
     {cst, _diags} = Parser.parse_tokens(view)
     roles = role_map(cst, view)
     emit(view, roles)
@@ -182,12 +184,10 @@ defmodule Toxic2.SemanticTokens do
   end
 
   # `value |> normalize` — a bare identifier piped into is a call, not a variable.
-  defp node_roles(:binary_op, [_lhs, {:token, oi, _of, _od}, {:token, ri, _rf, _rd}], view, acc) do
-    if Tokens.kind(view, oi) == :arrow_op and Tokens.value(view, oi) == :|> and
-         Tokens.kind(view, ri) == :identifier and
-         Tokens.value(view, ri) not in @control and Tokens.value(view, ri) not in @special_vars,
-       do: Map.put_new(acc, ri, {:function, []}),
-       else: acc
+  defp node_roles(:binary_op, [_lhs, {:token, oi, _, _}, rhs], view, acc) do
+    if Tokens.kind(view, oi) == :arrow_op and Tokens.value(view, oi) == :|>,
+      do: mark_pipe_target(rhs, view, acc),
+      else: acc
   end
 
   # `alias Foo.Bar.{Baz, Qux}` — every segment of the base is a namespace prefix.
@@ -227,6 +227,25 @@ defmodule Toxic2.SemanticTokens do
   end
 
   defp node_roles(_kind, _ch, _view, acc), do: acc
+
+  defp mark_pipe_target({:token, _, _, _} = token, view, acc) do
+    case leaf_id(token, view) do
+      {i, name} when name not in @control and name not in @special_vars ->
+        Map.put_new(acc, i, {:function, []})
+
+      _ ->
+        acc
+    end
+  end
+
+  defp mark_pipe_target({:node, :remote_call, _, [_base, name | _args], _, _}, view, acc) do
+    case leaf_id(name, view) do
+      {i, _} -> Map.put_new(acc, i, {:method, []})
+      nil -> acc
+    end
+  end
+
+  defp mark_pipe_target(_node, _view, acc), do: acc
 
   # --- specific markers --------------------------------------------------------------------
 
@@ -330,10 +349,13 @@ defmodule Toxic2.SemanticTokens do
     acc = if idx, do: Map.put_new(acc, idx, {type, [:declaration]}), else: acc
 
     # Type variables: the parameters of a `@type t(a)` head and the keys of a spec `when a: var`.
+    keys = constraint_keys(constraints, view)
+    acc = Enum.reduce(keys, acc, &Map.put_new(&2, &1, {:variable, []}))
+
     vars =
       MapSet.union(
         MapSet.new(head_params(type, subject, view)),
-        MapSet.new(constraint_keys(constraints, view))
+        MapSet.new(keys, &Tokens.value(view, &1))
       )
 
     acc = type_roles(sig, false, vars, view, acc)
@@ -363,7 +385,7 @@ defmodule Toxic2.SemanticTokens do
     for {:node, :kw_list, _sp, pairs, _f, _d} <- constraints,
         {:node, :kw_pair, _psp, [{:token, i, _tf, _td} | _], _pf, _pd} <- pairs,
         Tokens.kind(view, i) == :kw_identifier,
-        do: Tokens.value(view, i)
+        do: i
   end
 
   # Typespec context. Names are types unless they are type variables or the name of an annotated
@@ -493,7 +515,7 @@ defmodule Toxic2.SemanticTokens do
   defp emit_span(view, i, type, mods) do
     case Tokens.span(view, i) do
       {sl, sc, el, ec} when el == sl ->
-        {sl, sc, el, narrow_end(view, i, type, sc, ec), type, mods}
+        {sl, sc, el, narrow_end(view, i, ec), type, mods}
 
       _ ->
         # Multi-line (shouldn't happen for what we emit) — drop defensively.
@@ -501,15 +523,10 @@ defmodule Toxic2.SemanticTokens do
     end
   end
 
-  # `:kw_identifier` span includes the trailing `:`; highlight only the key text (value length).
-  defp narrow_end(view, i, :property, sc, ec) do
-    case Tokens.value(view, i) do
-      v when is_binary(v) -> sc + String.length(v)
-      _ -> ec
-    end
+  # The trailing colon is syntax for both data keys and typespec constraint keys.
+  defp narrow_end(view, i, ec) do
+    if Tokens.kind(view, i) == :kw_identifier, do: ec - 1, else: ec
   end
-
-  defp narrow_end(_view, _i, _type, _sc, ec), do: ec
 
   # Lexical defaults — purely by token kind, no CST needed.
   defp lexical(:atom), do: {:atom, [:readonly]}
