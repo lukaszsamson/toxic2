@@ -13,6 +13,9 @@ defmodule Toxic2.Conformance.Corpus do
 
   @type entry :: %{source: String.t(), tags: [atom()]}
 
+  @reject_bare_sigils Version.match?(System.version(), ">= 1.21.0-dev")
+  @bare_sigils [{"~x", [:sigil]}, {"~X123", [:sigil]}, {"1\n~x", [:sigil]}]
+
   @valid [
     # literals
     {"42", [:literal]},
@@ -131,10 +134,6 @@ defmodule Toxic2.Conformance.Corpus do
     # backslash stays literal content (the `~s` macro unescapes later), not a `\` + interpolation.
     {"~s\"\"\"\nreal \#{a} then \\\#{b} done\n\"\"\"", [:heredoc, :sigil]},
     {"~S\"\"\"\nlit \\\#{b}\n\"\"\"", [:heredoc, :sigil]},
-    # a sigil name sitting at EOF with no delimiter is dropped wholesale (empty program)
-    {"~x", [:sigil]},
-    {"~X123", [:sigil]},
-    {"1\n~x", [:sigil]},
     # struct with a non-alias base (dynamic struct)
     {"%mod{a: 1}", [:struct]},
     {"%nil{}", [:struct]},
@@ -639,10 +638,14 @@ defmodule Toxic2.Conformance.Corpus do
   ]
 
   @spec valid() :: [entry()]
-  def valid, do: Enum.map(@valid, fn {s, t} -> %{source: s, tags: t} end)
+  def valid, do: examples(@valid, if(@reject_bare_sigils, do: [], else: @bare_sigils))
 
   @spec invalid() :: [entry()]
-  def invalid, do: Enum.map(@invalid, fn {s, t} -> %{source: s, tags: t} end)
+  def invalid, do: examples(@invalid, if(@reject_bare_sigils, do: @bare_sigils, else: []))
+
+  defp examples(base, extra) do
+    base |> Enum.concat(extra) |> Enum.map(fn {s, t} -> %{source: s, tags: t} end)
+  end
 
   @spec all() :: [entry()]
   def all, do: Enum.concat(valid(), invalid())

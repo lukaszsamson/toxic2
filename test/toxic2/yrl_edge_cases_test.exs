@@ -694,12 +694,10 @@ defmodule Toxic2.YrlEdgeCasesTest do
     test "a not in b (same line) still fuses (no regression)" do
       assert_accepted("a not in b")
 
-      # `not`/`in` keyword anchors are only filled in token_metadata mode; default mode is no-meta.
-      assert ast("a not in b") ==
-               {:not, [],
-                [
-                  {:in, [], [{:a, [line: 1, column: 1], nil}, {:b, [line: 1, column: 10], nil}]}
-                ]}
+      assert {:not, meta, [{:in, [], [{:a, _, nil}, {:b, _, nil}]}]} = ast("a not in b")
+
+      assert Keyword.get(meta, :not_in, false) ==
+               Version.match?(System.version(), ">= 1.21.0-dev")
     end
   end
 

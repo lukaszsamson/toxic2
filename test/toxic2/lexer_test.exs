@@ -162,6 +162,19 @@ defmodule Toxic2.LexerTest do
     end
   end
 
+  test "Unicode 18 allows Devanagari letter alternate DDDA as an identifier" do
+    identifier = <<0x11B0A::utf8>>
+    assert shapes(identifier) == [{:identifier, identifier}]
+  end
+
+  test "bidirectional skeleton ordering preserves digits in RTL spans" do
+    alias Toxic2.String.Tokenizer.Security
+
+    assert Security.unbidify(~c"a_א12") == ~c"a_12א"
+    assert Security.unbidify(~c"x_بج۱۲") == ~c"x_۱۲جب"
+    assert Security.unbidify(~c"x_بج_") == ~c"x_جب_"
+  end
+
   describe "no fused `not in` (P2)" do
     test "`not in` stays two tokens; fusion is a parser/lowering concern" do
       assert shapes("a not in b") == [
@@ -194,6 +207,37 @@ defmodule Toxic2.LexerTest do
 
     test "hex / octal / binary integers" do
       assert shapes("0xFF 0o17 0b1010") == [{:int, 255}, {:int, 15}, {:int, 10}]
+    end
+
+    test "max_integer_bytes counts radix digits and keeps lexing after rejected integers" do
+      source = "1_2 0xA_B 0o7_0 0b1_0 &0xA_B 1.25 123 0xABC 0o777 0b111 &123 42"
+      {tokens, []} = Toxic2.tokenize(source, max_integer_bytes: 2)
+      error = Toxic2.LexError.new(:integer_exceeds_max_bytes, %{max_integer_bytes: 2})
+
+      assert Enum.map(tokens, &{Token.kind(&1), Token.value(&1)}) == [
+               {:int, 12},
+               {:int, 171},
+               {:int, 56},
+               {:int, 2},
+               {:capture_int, 171},
+               {:flt, 1.25},
+               {:error, error},
+               {:error, error},
+               {:error, error},
+               {:error, error},
+               {:error, error},
+               {:int, 42}
+             ]
+
+      assert {123, []} = Toxic2.parse_to_ast("123", max_integer_bytes: :system_limit)
+
+      source = ~S("#{123}")
+
+      {_ast, diagnostics, []} =
+        Toxic2.string_to_quoted_with_comments(source, max_integer_bytes: 2)
+
+      assert [diagnostic] = diagnostics
+      assert Toxic2.Diagnostic.code(diagnostic) == :integer_exceeds_max_bytes
     end
 
     test "floats incl. exponents" do
@@ -586,14 +630,24 @@ defmodule Toxic2.LexerTest do
              ]
     end
 
-    test "a sigil name at EOF with no delimiter is dropped wholesale (matches the reference)" do
-      assert shapes("~x") == []
-      assert shapes("~X123") == []
-      # a trailing incomplete sigil drops without disturbing earlier tokens
-      assert shapes("1\n~x") == [{:int, 1}, {:eol, 1}]
+    test "a sigil name at EOF follows the reference's opening delimiter rule" do
+      for {name, prefix, preceding_tokens} <- [
+            {"x", "", []},
+            {"X123", "", []},
+            {"x", "1\n", [{:int, 1}, {:eol, 1}]}
+          ] do
+        source = prefix <> "~" <> name
+
+        if Version.match?(System.version(), ">= 1.21.0-dev") do
+          err = Toxic2.LexError.new(:sigil_missing_opening_delimiter, %{name: name})
+          assert shapes(source) == Enum.concat(preceding_tokens, [{:error, err}])
+        else
+          assert shapes(source) == preceding_tokens
+        end
+      end
     end
 
-    test "a sigil with a non-EOF invalid delimiter still errors (only the EOF case is dropped)" do
+    test "a sigil with a non-EOF invalid delimiter errors" do
       assert [{:sigil_start, "x"}, {:error, %Toxic2.LexError{code: :invalid_sigil_delimiter}}] =
                shapes("~x ")
     end

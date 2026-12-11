@@ -52,6 +52,8 @@ defmodule Toxic2.Parser do
 
   alias Toxic2.{CST, Diagnostics, LexError, Precedence, Tokens}
 
+  @elixir_1_21 Version.match?(System.version(), ">= 1.21.0-dev")
+
   # Narrow inlining of the tiny LOCAL span builders on the hot node-construction path (A/B-measured).
   @compile {:inline, merge: 2, merge_tt: 3, merge_ct: 3, merge_tc: 3}
 
@@ -211,6 +213,7 @@ defmodule Toxic2.Parser do
   # own `if`/`cond` conditions).
   defp parse_expr(t, i, min_bp, ctx, diags, nid, fuel) do
     {lhs, i, diags, nid, fuel} = parse_prefix(t, i, ctx, diags, nid, fuel)
+
     # `postfix` loops internally and applies often (every paren call), so guarding its entry only
     # double-evaluates its predicate — left unguarded. The next two combinators ARE worth gating.
     {lhs, i, diags, nid, fuel} = postfix(t, i, lhs, ctx, diags, nid, fuel)
@@ -3063,8 +3066,10 @@ defmodule Toxic2.Parser do
     op_ctx = prefix_operand_ctx(ctx)
 
     if kind == :ellipsis_op and dotdot_operand?(t, operand_start) do
+      result = parse_expr(t, operand_start, @ellipsis_operand_bp, op_ctx, diags, nid, fuel - 1)
+
       {operand, k, diags, nid, fuel} =
-        parse_expr(t, operand_start, @ellipsis_operand_bp, op_ctx, diags, nid, fuel - 1)
+        continue_unmatched_unary(result, t, @ellipsis_operand_bp, op_ctx)
 
       span = merge(cst_span(t, op_leaf), cst_span(t, operand))
       {CST.node(:unary_op, span, [op_leaf, operand], :matched, nil), k, diags, nid, fuel}
@@ -3095,21 +3100,8 @@ defmodule Toxic2.Parser do
     # `:struct_name` keeps the following `{` as the struct-body delimiter through unary chains).
     op_ctx = prefix_operand_ctx(ctx)
 
-    {operand, k, diags, nid, fuel} =
-      parse_unary_operand(prefix_bp, t, operand_start, op_ctx, diags, nid, fuel)
-
-    # Elixir's `unary_op_eol unmatched_expr` (since elixir@2e9ce85e9): an operand ending in a
-    # `do … end` block continues its trailing operator chain under the unary's own precedence,
-    # exactly like a matched operand — `!if a do b end || c` is `(!if …) || c` (`!` 300 beats `||`
-    # 130) while `&if a do b end || c` stays `&(if … || c)` (capture 90 loses to `||`). The operand
-    # parse stops at the do-block, so re-enter the led loop with `prefix_bp` to attach what binds
-    # tighter than this unary.
-    {operand, k, diags, nid, fuel} =
-      if has_do_block?(operand) do
-        led(t, k, operand, prefix_bp, op_ctx, diags, nid, fuel)
-      else
-        {operand, k, diags, nid, fuel}
-      end
+    result = parse_unary_operand(prefix_bp, t, operand_start, op_ctx, diags, nid, fuel)
+    {operand, k, diags, nid, fuel} = continue_unmatched_unary(result, t, prefix_bp, op_ctx)
 
     node =
       CST.node(
@@ -3121,6 +3113,18 @@ defmodule Toxic2.Parser do
       )
 
     {node, k, diags, nid, fuel}
+  end
+
+  # The operand parse stops at a do-block. Resume the infix loop at the unary's binding
+  # power so a tighter operator still binds inside the unary, including across nested prefixes.
+  defp continue_unmatched_unary({operand, k, diags, nid, fuel} = result, t, prefix_bp, ctx) do
+    if unmatched_operand?(operand) do
+      # Older grammars consume the full downstream expression once the operand has a do-block.
+      min_bp = if @elixir_1_21, do: prefix_bp, else: 0
+      led(t, k, operand, min_bp, ctx, diags, nid, fuel)
+    else
+      result
+    end
   end
 
   # `@` (at_op, 320) binds TIGHTER than the dot/access postfixes (310), so they attach to the

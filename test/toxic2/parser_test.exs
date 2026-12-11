@@ -164,29 +164,31 @@ defmodule Toxic2.ParserTest do
     # a do-block operand no longer makes the unary greedy — trailing binary ops attach per the
     # unary's own precedence (`!`/`not`/`-`/`@` beat `||`/`and`/`+`; capture `&`/`...` lose to
     # `||` but beat `when`).
-    test "unary ops with do-end blocks follow operator precedence" do
-      assert ast!("!if a do b end || !if b do c end") ==
-               ast!("!(if a do b end) || !(if b do c end)")
+    if Version.match?(System.version(), ">= 1.21.0-dev") do
+      test "unary ops with do-end blocks follow operator precedence" do
+        assert ast!("!if a do b end || !if b do c end") ==
+                 ast!("!(if a do b end) || !(if b do c end)")
 
-      assert ast!("not case x do y -> z end and w") ==
-               ast!("not(case x do y -> z end) and w")
+        assert ast!("not case x do y -> z end and w") ==
+                 ast!("not(case x do y -> z end) and w")
 
-      assert ast!("!!if a do b end || c") == ast!("!!(if a do b end) || c")
-      assert ast!("-if a do b end + c") == ast!("-(if a do b end) + c")
-      assert ast!("@if a do b end || c") == ast!("@(if a do b end) || c")
+        assert ast!("!!if a do b end || c") == ast!("!!(if a do b end) || c")
+        assert ast!("-if a do b end + c") == ast!("-(if a do b end) + c")
+        assert ast!("@if a do b end || c") == ast!("@(if a do b end) || c")
 
-      assert ast!("&if a do b end || c") == ast!("&(if a do b end || c)")
-      assert ast!("&if a do b end when c") == ast!("(&(if a do b end)) when c")
-      assert ast!("...if a do b end || c") == ast!("...(if a do b end || c)")
-      assert ast!("...if a do b end when c") == ast!("(...(if a do b end)) when c")
+        assert ast!("&if a do b end || c") == ast!("&(if a do b end || c)")
+        assert ast!("&if a do b end when c") == ast!("(&(if a do b end)) when c")
+        assert ast!("...if a do b end || c") == ast!("...(if a do b end || c)")
+        assert ast!("...if a do b end when c") == ast!("(...(if a do b end)) when c")
 
-      assert ast!("!@if a do b end || c") == ast!("!@(if a do b end) || c")
-      assert ast!("!&if a do b end || c") == ast!("!(&(if a do b end || c))")
-      assert ast!("&!if a do b end || c") == ast!("&(!(if a do b end) || c)")
-      assert ast!("...!if a do b end || c") == ast!("...(!(if a do b end) || c)")
+        assert ast!("!@if a do b end || c") == ast!("!@(if a do b end) || c")
+        assert ast!("!&if a do b end || c") == ast!("!(&(if a do b end || c))")
+        assert ast!("&!if a do b end || c") == ast!("&(!(if a do b end) || c)")
+        assert ast!("...!if a do b end || c") == ast!("...(!(if a do b end) || c)")
 
-      assert ast!("!foo a, b") == ast!("!foo(a, b)")
-      assert ast!("!foo || if a do b end") == ast!("!foo || (if a do b end)")
+        assert ast!("!foo a, b") == ast!("!foo(a, b)")
+        assert ast!("!foo || if a do b end") == ast!("!foo || (if a do b end)")
+      end
     end
 
     test "`..`/`...` are nullary, and `...` is a low-precedence unary prefix" do
@@ -1095,6 +1097,23 @@ defmodule Toxic2.ParserTest do
 
       assert {{:not, _, [{:in, _, [{:a, _, nil}, {:b, _, nil}]}]}, _} =
                Toxic2.parse_to_ast("not a in b")
+    end
+  end
+
+  if Version.match?(System.version(), ">= 1.21.0-dev") do
+    test "unary operators bind through do/end blocks by their precedence" do
+      for {source, expected} <- [
+            {"!if a do b end || c", "!(if a do b end) || c"},
+            {"!!if a do b end || c", "!!(if a do b end) || c"},
+            {"@if a do b end || c", "@(if a do b end) || c"},
+            {"&if a do b end || c", "&(if a do b end || c)"},
+            {"...if a do b end || c", "...(if a do b end || c)"},
+            {"...if a do b end when c", "(...if a do b end) when c"},
+            {"&!if a do b end || c", "&(!(if a do b end) || c)"},
+            {"...!if a do b end || c", "...(!(if a do b end) || c)"}
+          ] do
+        assert ast!(source) == ast!(expected), source
+      end
     end
   end
 

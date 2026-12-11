@@ -13,7 +13,7 @@ defmodule Toxic2 do
   Tokenize Elixir source into `{tokens, notices}`, both in source order (`notices` are the lexer's
   out-of-band warnings).
 
-  Delegates to `Toxic2.Lexer.tokenize/2`.
+  Accepts `:max_integer_bytes`. Delegates to `Toxic2.Lexer.tokenize/2`.
   """
   @spec tokenize(binary(), keyword()) :: {[Toxic2.Token.t()], [term()]}
   defdelegate tokenize(source, opts \\ []), to: Toxic2.Lexer
@@ -34,6 +34,9 @@ defmodule Toxic2 do
 
   Options:
 
+    * `:max_integer_bytes` (default `:system_limit`) — cap the size of an integer literal before
+      converting it. An explicit cap counts digits and excludes separators and base prefixes.
+      Literals beyond the limit produce a lexer diagnostic.
     * `:existing_atoms_only` — atomize source names with `String.to_existing_atom/1` (tolerant of
       untrusted input; missing atoms become `{:__error__, ...}` with a lowerer diagnostic).
     * `:range` (default `false`) — attach `range: {{start_line, start_col}, {end_line, end_col}}`

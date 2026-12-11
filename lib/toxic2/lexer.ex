@@ -43,6 +43,8 @@ defmodule Toxic2.Lexer do
 
   alias Toxic2.LexError
 
+  @reject_bare_sigils Version.match?(System.version(), ">= 1.21.0-dev")
+
   # Narrow inlining of tiny, hot, LOCAL helpers (cross-module calls are unaffected). Recursive
   # scanners (`lex/6`, `word_len/2`, `read_atom_name/1`, `consume_eols/4`, `plain_run_len/4`) are
   # deliberately excluded — inlining them risks code growth / worse i-cache. A/B-measured.
@@ -189,8 +191,8 @@ defmodule Toxic2.Lexer do
   parse boundary (`Diagnostics.number/2`).
   """
   @spec tokenize(binary(), keyword()) :: {[token()], [warning()]}
-  def tokenize(source, _opts \\ []) when is_binary(source) do
-    {tokens, warnings, _comments} = do_tokenize(source, false)
+  def tokenize(source, opts \\ []) when is_binary(source) do
+    {tokens, warnings, _comments} = do_tokenize(source, false, opts)
     {tokens, warnings}
   end
 
@@ -202,17 +204,23 @@ defmodule Toxic2.Lexer do
   data `Code.string_to_quoted_with_comments/2` collects via `:preserve_comments`.
   """
   @spec tokenize_with_comments(binary(), keyword()) :: {[token()], [warning()], [tuple()]}
-  def tokenize_with_comments(source, _opts \\ []) when is_binary(source),
-    do: do_tokenize(source, true)
+  def tokenize_with_comments(source, opts \\ []) when is_binary(source),
+    do: do_tokenize(source, true, opts)
 
-  # `keep_comments?` is the ONLY difference between the two entry points: `tokenize/2` used to build
-  # a `"#" <> body` binary, a six-field tuple and a `next_eol_count/2` scan for every comment only to
-  # throw the lot away. The flag rides the BOTTOM of the terminator stack `st` rather than as a 7th
-  # argument to the whole `lex/6` family — `st` is only ever matched at its HEAD (`:brace` /
-  # `{:interp, _}`), so a bottom element is invisible to every push and pop, and the hot per-token
-  # clauses keep their argument count (and register allocation) unchanged.
-  defp do_tokenize(source, keep_comments?) do
-    {rev_tokens, rev_notices} = lex(source, 1, 1, [], [], [keep_comments?])
+  # Keep the scanner's options next to its terminator stack so they survive interpolation and
+  # are available in constant time at any nesting depth.
+  defp do_tokenize(source, keep_comments?, opts) do
+    max_integer_bytes =
+      case Keyword.get(opts, :max_integer_bytes) do
+        size when is_integer(size) and size > 0 -> size
+        _ -> :system_limit
+      end
+
+    state =
+      {[], keep_comments?, max_integer_bytes,
+       Keyword.get(opts, :grapheme_identifier_columns, false)}
+
+    {rev_tokens, rev_notices} = lex(source, 1, 1, [], [], state)
     tokens = :lists.reverse(rev_tokens)
 
     # Comments and the `:unicode_name` marker ride the `w` channel alongside lexer warnings; one
@@ -509,9 +517,9 @@ defmodule Toxic2.Lexer do
     {rlen, ok, after_digits} = digit_run(rest, class, 0, :start)
 
     if ok do
-      total = 2 + rlen
-      value = bin |> binary_part(2, rlen) |> strip_underscores() |> String.to_integer(base)
-      cont(after_digits, {:int, line, col, line, col + total, value}, acc, w, st)
+      digits = binary_part(rest, 0, rlen)
+      result = read_integer(digits, base, st)
+      finish_number(result, :int, after_digits, line, {col, col + 2 + rlen}, acc, w, st)
     else
       num_error(bin, 2 + rlen, line, col, acc, w, st)
     end
@@ -527,18 +535,17 @@ defmodule Toxic2.Lexer do
         {elen, exp_ok} = scan_exp(after_frac)
         total = ilen + 1 + flen + elen
 
-        # `String.to_float/1` raises on overflow (`1.0e309` → infinity); stay total and diagnose it.
-        with true <- int_ok and frac_ok and exp_ok,
-             {:ok, value} <- safe_to_float(strip_underscores(binary_part(bin, 0, total))) do
-          cont(rest_at(bin, total), {:flt, line, col, line, col + total, value}, acc, w, st)
+        if int_ok and frac_ok and exp_ok do
+          result = safe_to_float(strip_underscores(binary_part(bin, 0, total)))
+          finish_number(result, :flt, rest_at(bin, total), line, {col, col + total}, acc, w, st)
         else
-          _ -> num_error(bin, total, line, col, acc, w, st)
+          num_error(bin, total, line, col, acc, w, st)
         end
 
       _ ->
         if int_ok do
-          value = bin |> binary_part(0, ilen) |> strip_underscores() |> String.to_integer()
-          cont(after_int, {:int, line, col, line, col + ilen, value}, acc, w, st)
+          result = read_integer(binary_part(bin, 0, ilen), 10, st)
+          finish_number(result, :int, after_int, line, {col, col + ilen}, acc, w, st)
         else
           num_error(bin, ilen, line, col, acc, w, st)
         end
@@ -630,9 +637,19 @@ defmodule Toxic2.Lexer do
   # underscores are valid capture arguments: `&0x0A`, `&0o12`, `&0b1010`, `&1_0` (R13).
   defp lex(<<?&, d, _::binary>> = bin, line, col, acc, w, st) when is_digit(d) do
     case capture_int_scan(rest_at(bin, 1)) do
-      {:ok, nlen, value} ->
-        tok = {:capture_int, line, col, line, col + 1 + nlen, value}
-        cont(rest_at(bin, 1 + nlen), tok, acc, w, st)
+      {:ok, nlen, digits, base} ->
+        result = read_integer(digits, base, st)
+
+        finish_number(
+          result,
+          :capture_int,
+          rest_at(bin, 1 + nlen),
+          line,
+          {col, col + 1 + nlen},
+          acc,
+          w,
+          st
+        )
 
       {:error, nlen} ->
         num_error(bin, 1 + nlen, line, col, acc, w, st)
@@ -663,19 +680,58 @@ defmodule Toxic2.Lexer do
   # `{}:` followed by a kw separator is an operator keyword key.
   defp lex(<<?{, _::binary>> = bin, line, col, acc, w, st) do
     case op_kw_len(bin) do
-      nil -> cont(rest_at(bin, 1), {:"{", line, col, line, col + 1, nil}, acc, w, [:brace | st])
-      len -> emit_op_kw(bin, len, line, col, acc, w, st)
+      nil ->
+        cont(
+          rest_at(bin, 1),
+          {:"{", line, col, line, col + 1, nil},
+          acc,
+          w,
+          push_terminator(st, :brace)
+        )
+
+      len ->
+        emit_op_kw(bin, len, line, col, acc, w, st)
     end
   end
 
   # --- `}` ends an interpolation (resume the string) OR closes a brace ---
-  defp lex(<<?}, rest::binary>>, line, col, acc, w, [{:interp, resume} | st]) do
+  defp lex(
+         <<?}, rest::binary>>,
+         line,
+         col,
+         acc,
+         w,
+         {[{:interp, resume} | frames], comments, cap, graphemes?}
+       ) do
     token = {:end_interpolation, line, col, line, col + 1, nil}
-    resume_interp(resume, rest, line, col + 1, [token | acc], w, st)
+
+    resume_interp(
+      resume,
+      rest,
+      line,
+      col + 1,
+      [token | acc],
+      w,
+      {frames, comments, cap, graphemes?}
+    )
   end
 
-  defp lex(<<?}, rest::binary>>, line, col, acc, w, [:brace | st]),
-    do: cont(rest, {:"}", line, col, line, col + 1, nil}, acc, w, st)
+  defp lex(
+         <<?}, rest::binary>>,
+         line,
+         col,
+         acc,
+         w,
+         {[:brace | frames], comments, cap, graphemes?}
+       ),
+       do:
+         cont(
+           rest,
+           {:"}", line, col, line, col + 1, nil},
+           acc,
+           w,
+           {frames, comments, cap, graphemes?}
+         )
 
   defp lex(<<?}, rest::binary>>, line, col, acc, w, st),
     do: cont(rest, {:"}", line, col, line, col + 1, nil}, acc, w, st)
@@ -948,9 +1004,27 @@ defmodule Toxic2.Lexer do
   # `:identifier` (usable as a name), `:alias` (Module-like), or `:atom` (unicode-uppercase —
   # valid ONLY as an atom name, not a standalone identifier). Columns advance by codepoint count.
 
+  # Parser metadata follows Elixir's codepoint lengths for identifiers. The semantic
+  # token API uses grapheme columns throughout the line. Measure the consumed source
+  # spelling in that mode, since the tokenizer can normalize the returned name.
+  defp unicode_word(bin, st) do
+    case Toxic2.String.Tokenizer.tokenize(bin) do
+      {kind, name, rest, len, ascii?, special} ->
+        {kind, name, rest, identifier_width(bin, rest, len, st), ascii?, special}
+
+      error ->
+        error
+    end
+  end
+
+  defp identifier_width(bin, rest, _len, {_, _, _, true}),
+    do: String.length(binary_part(bin, 0, byte_size(bin) - byte_size(rest)))
+
+  defp identifier_width(_bin, _rest, len, _st), do: len
+
   # Identifier position (start of a word). `:atom`-kind words and tokenizer errors are rejected.
   defp lex_unicode(bin, line, col, acc, w, st) do
-    case Toxic2.String.Tokenizer.tokenize(bin) do
+    case unicode_word(bin, st) do
       {:identifier, name, rest, len, _ascii?, special} ->
         emit_unicode_name(name, rest, len, special, line, col, acc, w, st)
 
@@ -1042,12 +1116,13 @@ defmodule Toxic2.Lexer do
   # Atom-literal position (`:` already at `col`; `wordbin` is one past the colon). Every word
   # kind — including `:atom` (`:Σ`) — is a valid atom name here.
   defp lex_unicode_atom(wordbin, line, col, acc, w, st) do
-    case Toxic2.String.Tokenizer.tokenize(wordbin) do
+    case unicode_word(wordbin, st) do
       {kind, name, rest, len, _ascii?, _special} when kind in [:identifier, :alias, :atom] ->
         cont(rest, {:atom, line, col, line, col + 1 + len, name}, acc, uni_w(name, w), st)
 
       {:error, _reason} ->
         {clen, rest} = ident_run(wordbin)
+        clen = identifier_width(wordbin, rest, clen, st)
         err = LexError.new(:unexpected_token, %{})
         cont(rest, {:error, line, col, line, col + 1 + clen, err}, acc, w, st)
     end
@@ -1057,6 +1132,7 @@ defmodule Toxic2.Lexer do
   # `:error` token and consume the whole identifier-ish run so the lexer makes progress.
   defp unicode_error(bin, line, col, acc, w, st) do
     {clen, rest} = ident_run(bin)
+    clen = identifier_width(bin, rest, clen, st)
     err = LexError.new(:unexpected_token, %{})
     cont(rest, {:error, line, col, line, col + clen, err}, acc, w, st)
   end
@@ -1345,7 +1421,7 @@ defmodule Toxic2.Lexer do
   defp read_quoted(<<?#, ?{, rest::binary>>, line, col, buf, fs, acc, w, st, {qk, _role} = lit) do
     acc = flush_fragment(buf, fs, line, col, acc, frag_kind(qk))
     acc = [{:begin_interpolation, line, col, line, col + 2, nil} | acc]
-    lex(rest, line, col + 2, acc, w, [{:interp, {:quoted, lit}} | st])
+    lex(rest, line, col + 2, acc, w, push_terminator(st, {:interp, {:quoted, lit}}))
   end
 
   # CRLF is a normal newline kept verbatim (handled before the bare-CR `?break` error below).
@@ -1695,7 +1771,7 @@ defmodule Toxic2.Lexer do
   defp read_sigil(<<?#, ?{, rest::binary>>, line, col, buf, fs, acc, w, st, {_close, true} = sm) do
     acc = flush_fragment(buf, fs, line, col, acc, :string_fragment)
     acc = [{:begin_interpolation, line, col, line, col + 2, nil} | acc]
-    lex(rest, line, col + 2, acc, w, [{:interp, {:sigil, sm}} | st])
+    lex(rest, line, col + 2, acc, w, push_terminator(st, {:interp, {:sigil, sm}}))
   end
 
   # newlines are literal content (non-heredoc sigils may span lines); CRLF before the bare-CR check.
@@ -1841,11 +1917,15 @@ defmodule Toxic2.Lexer do
     )
   end
 
-  # A sigil name sitting immediately at EOF (no delimiter at all) is dropped wholesale: the
-  # reference tokenizer yields nothing for a trailing `~x` (the program is empty), so we pop the
-  # already-emitted `:sigil_start` and stop. A non-EOF invalid delimiter (e.g. `~x `) still errors.
-  defp begin_sigil(<<>>, _line, _col, [{:sigil_start, _, _, _, _, _} | acc], w, _st, _name),
-    do: {acc, w}
+  # Elixir 1.21 diagnoses a bare sigil at the point where its opening delimiter is missing.
+  defp begin_sigil(<<>>, line, col, [{:sigil_start, _, _, _, _, _} | acc], w, _st, name) do
+    if @reject_bare_sigils do
+      err = LexError.new(:sigil_missing_opening_delimiter, %{name: name})
+      {[{:error, line, col, line, col, err} | acc], w}
+    else
+      {acc, w}
+    end
+  end
 
   defp begin_sigil(other, line, col, acc, w, st, _name) do
     err = {:error, line, col, line, col, LexError.new(:invalid_sigil_delimiter, %{})}
@@ -1949,7 +2029,7 @@ defmodule Toxic2.Lexer do
        ) do
     acc = flush_fragment(buf, fs, line, col, acc, frag_of(ek))
     acc = [{:begin_interpolation, line, col, line, col + 2, nil} | acc]
-    lex(rest, line, col + 2, acc, w, [{:interp, {:heredoc, hc}} | st])
+    lex(rest, line, col + 2, acc, w, push_terminator(st, {:interp, {:heredoc, hc}}))
   end
 
   # CRLF is the line ending (kept verbatim), handled before the bare-CR `?break` error below.
@@ -2272,9 +2352,10 @@ defmodule Toxic2.Lexer do
      next_eol_count(after_comment, 0)}
   end
 
-  # The comment-collection flag sits at the bottom of the terminator stack (see `do_tokenize/2`).
-  defp keep_comments?([flag]) when is_boolean(flag), do: flag
-  defp keep_comments?([_frame | st]), do: keep_comments?(st)
+  defp push_terminator({frames, comments, cap, graphemes?}, frame),
+    do: {[frame | frames], comments, cap, graphemes?}
+
+  defp keep_comments?({_frames, flag, _cap, _graphemes?}), do: flag
 
   # comment `previous_eol_count` (mirrors Code): the preceding `:eol` run's newline count, 1 at the
   # start of input, else 0.
@@ -2501,21 +2582,39 @@ defmodule Toxic2.Lexer do
   defp cont_eof_error(acc, line, col),
     do: [{:error, line, col, line, col + 1, LexError.new(:invalid_eof_escape, %{})} | acc]
 
-  # `String.to_float/1` raises on an out-of-range magnitude (e.g. `1.0e309`); keep the lexer total.
+  defp finish_number({:ok, value}, kind, rest, line, {col, end_col}, acc, w, st),
+    do: cont(rest, {kind, line, col, line, end_col, value}, acc, w, st)
+
+  defp finish_number({:error, error}, _kind, rest, line, {col, end_col}, acc, w, st),
+    do: cont(rest, {:error, line, col, line, end_col, error}, acc, w, st)
+
+  # Float conversion can fail on overflow (e.g. 1.0e309).
   defp safe_to_float(bin) do
     {:ok, String.to_float(bin)}
   rescue
-    ArgumentError -> :error
+    ArgumentError -> {:error, LexError.new(:invalid_number)}
+    SystemLimitError -> {:error, LexError.new(:float_system_limit)}
+  end
+
+  defp read_integer(digits, base, {_frames, _comments, cap, _graphemes?}) do
+    digits = strip_underscores(digits)
+
+    if is_integer(cap) and byte_size(digits) > cap do
+      {:error, LexError.new(:integer_exceeds_max_bytes, %{max_integer_bytes: cap})}
+    else
+      {:ok, String.to_integer(digits, base)}
+    end
+  rescue
+    SystemLimitError -> {:error, LexError.new(:integer_system_limit)}
   end
 
   # `{digit_run class, base}` — the class is `:hex` or the highest digit byte of the radix.
-  defp capture_int_scan(<<?0, b, rest::binary>> = num) when b in [?x, ?o, ?b] do
+  defp capture_int_scan(<<?0, b, rest::binary>>) when b in [?x, ?o, ?b] do
     {class, base} = radix(b)
     {rlen, ok, _after} = digit_run(rest, class, 0, :start)
 
     if ok and rlen > 0 do
-      value = num |> binary_part(2, rlen) |> strip_underscores() |> String.to_integer(base)
-      {:ok, 2 + rlen, value}
+      {:ok, 2 + rlen, binary_part(rest, 0, rlen), base}
     else
       {:error, 2 + rlen}
     end
@@ -2525,7 +2624,7 @@ defmodule Toxic2.Lexer do
     {ilen, ok, _after} = digit_run(num, ?9, 0, :start)
 
     if ok do
-      {:ok, ilen, num |> binary_part(0, ilen) |> strip_underscores() |> String.to_integer()}
+      {:ok, ilen, binary_part(num, 0, ilen), 10}
     else
       {:error, ilen}
     end

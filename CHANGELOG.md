@@ -6,8 +6,23 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- Lexer: accept the `max_integer_bytes` option for decimal and radix integers, including
+  capture arguments. Integers and floats that exceed the VM limit produce diagnostics.
+
 ### Fixed
 
+- Semantic tokens: a bare identifier piped into (`value |> normalize`) is a `function`, not a `variable`.
+- Semantic tokens: names inside `@spec`/`@callback`/`@type` are classified in typespec context (`type` for type references, `variable` for type variables and annotated argument names); guarded specs keep their `typespec` subject.
+- Semantic tokens: `defimpl` no longer marks the protocol as a definition; all base segments of a multi alias are `namespace`.
+- Semantic tokens: the `variable` gate is applied per statement in nested bodies, so one syntax error no longer strips variables from the whole module.
+- Semantic tokens: documented that columns are counted in grapheme clusters.
+- Lexer: on Elixir 1.21, report a missing opening delimiter for bare sigils at end of input.
+- Parser: match Elixir 1.21 unary precedence around `do` blocks and preserve membership chains
+  and block metadata in the lowered AST.
+- Unicode identifiers: use Unicode 18 data, preserve digit order in right-to-left confusable
+  skeletons, and identify invalid normalized source prefixes in linear time.
 - Parser: a kw-only no-parens call as a keyword value in a parens call / list / tuple / bitstring /
   access / map now absorbs the rest of the trailing keyword run into the inner call, matching the
   oracle (`quote(do: defstruct a: 1, b: 2)` no longer false-errors with `:no_parens_kw_not_last`).
