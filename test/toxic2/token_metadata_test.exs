@@ -16,6 +16,32 @@ defmodule Toxic2.TokenMetadataTest do
   @encoder &__MODULE__.encode/2
   def encode(value, meta), do: {:ok, {:__block__, meta, [value]}}
 
+  test "metadata for block origins and membership chains matches the reference parser" do
+    for source <- [
+          "\n a; b",
+          "(not a)",
+          "(a not in b)",
+          "a not in\nb",
+          "a\nnot in\nb",
+          "()",
+          "f do a else b; c end",
+          "f do a else end",
+          "f do unquote_splicing(xs) else unquote_splicing(ys) end",
+          "fn -> a; b end",
+          "fn -> ; b end",
+          "fn -> unquote_splicing(xs) end",
+          ~S("#{a; b}"),
+          ~S("#{}")
+        ] do
+      assert_parity(source)
+    end
+
+    if Version.match?(System.version(), ">= 1.21.0-dev") do
+      assert_parity("a not in b in c")
+      assert_parity("not a in b in c")
+    end
+  end
+
   defp oracle!(src), do: Toxic2.Test.Oracle.quoted_with_token_metadata(src, @encoder)
 
   defp mine(src) do

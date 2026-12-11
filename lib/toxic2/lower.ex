@@ -19,6 +19,8 @@ defmodule Toxic2.Lower do
 
   alias Toxic2.{CST, Diagnostics, Tokens}
 
+  @elixir_1_21 Version.match?(System.version(), ">= 1.21.0-dev")
+
   # Sparse grapheme index (see `gc_index/1`): one entry per `@gc_index_step` columns, built only for
   # mixed lines whose non-ASCII tail exceeds `@gc_index_min` bytes.
   @gc_index_step 32
@@ -1142,11 +1144,16 @@ defmodule Toxic2.Lower do
   defp col_byte_walk(bin, n, off) when n > 0 do
     case ascii_span(bin, 0, n + 1) do
       # `n + 1` ASCII bytes ahead: each of the first `n` is followed by ASCII, so each is a cluster.
-      {a, _tail} when a > n -> off + n
+      {a, _tail} when a > n ->
+        off + n
+
       # The run reaches the line end: every one of its bytes is its own cluster.
-      {a, <<>>} -> if a == n, do: off + n, else: :past
+      {a, <<>>} ->
+        if a == n, do: off + n, else: :past
+
       # A non-ASCII byte cut the run short — it extends the cluster the LAST ASCII byte starts.
-      {a, _tail} -> col_byte_gc(bin, a, n, off)
+      {a, _tail} ->
+        col_byte_gc(bin, a, n, off)
     end
   end
 
@@ -1422,15 +1429,13 @@ defmodule Toxic2.Lower do
   # Attach this CST node's span as the range — UNLESS the lowered result already carries one, which
   # means `lower_kind` passed a child through transparently (single-statement block/paren); the
   # child's own (tighter) range must win.
-  defp put_node_range({form, meta, args}, cst, opts) when is_list(meta) do
+  defp put_node_range({form, meta, args}, cst, opts) do
     if range_enabled?(opts) and not Keyword.has_key?(meta, :range) do
       {form, with_range(meta, cspan(cst), opts), args}
     else
       {form, meta, args}
     end
   end
-
-  defp put_node_range(ast, _cst, _opts), do: ast
 
   # Atomize a source-derived name into its leaf node, or — under `existing_atoms_only` for a missing
   # atom — emit a lowerer diagnostic and an error node (never raise).
@@ -1466,8 +1471,10 @@ defmodule Toxic2.Lower do
   defp lower_kind(:expr_list, [], _cst, _view, opts, acc, nid),
     do: {{:__block__, if(tm?(opts), do: [line: 1, column: 1], else: []), []}, acc, nid}
 
-  defp lower_kind(:expr_list, ch, _cst, view, opts, acc, nid),
-    do: lower_block(ch, view, opts, acc, nid)
+  defp lower_kind(:expr_list, ch, _cst, view, opts, acc, nid) do
+    origin = if @elixir_1_21 and tm?(opts), do: [line: 1, column: 1], else: []
+    lower_sequence(ch, origin, view, opts, acc, nid)
+  end
 
   defp lower_kind(:paren, ch, cst, view, opts, acc, nid),
     do: lower_paren(ch, cst, view, opts, acc, nid)
@@ -1574,8 +1581,8 @@ defmodule Toxic2.Lower do
   end
 
   # An interpolation's inner is a block (`#{a; b}` → `{:__block__, ...}`, `#{a}` → `a`).
-  defp lower_kind(:interp, ch, _cst, view, opts, acc, nid),
-    do: lower_block(ch, view, opts, acc, nid)
+  defp lower_kind(:interp, ch, cst, view, opts, acc, nid),
+    do: lower_interpolation(ch, cst, view, opts, acc, nid)
 
   defp lower_kind(_other, _ch, cst, view, _opts, acc, nid), do: {error_ast(cst, view), acc, nid}
 
@@ -1622,7 +1629,7 @@ defmodule Toxic2.Lower do
 
   defp lower_interp_part(child, view, opts, parts, acc, nid) do
     if ckind(child) == :interp do
-      {ast, acc, nid} = lower_block(cchildren(child), view, opts, acc, nid)
+      {ast, acc, nid} = lower_interpolation(cchildren(child), child, view, opts, acc, nid)
       {[{:interp, ast, cspan(child)} | parts], acc, nid}
     else
       {parts, acc, nid}
@@ -1899,17 +1906,30 @@ defmodule Toxic2.Lower do
   defp sigil_segments([], _opts), do: [""]
   defp sigil_segments(parts, opts), do: Enum.map(parts, &string_segment(&1, opts))
 
-  defp lower_block([], _view, _opts, acc, nid), do: {{:__block__, [], []}, acc, nid}
+  defp lower_interpolation(ch, cst, view, opts, acc, nid) do
+    origin =
+      if @elixir_1_21 do
+        if tm?(opts), do: span_meta(cspan(cst)), else: []
+      else
+        if tm?(opts) and ch == [], do: [line: 1, column: 1], else: []
+      end
 
-  defp lower_block([only], view, opts, acc, nid) do
+    lower_sequence(ch, origin, view, opts, acc, nid)
+  end
+
+  defp lower_block(children, view, opts, acc, nid),
+    do: lower_sequence(children, [], view, opts, acc, nid)
+
+  defp lower_sequence([], origin, _view, _opts, acc, nid),
+    do: {{:__block__, origin, []}, acc, nid}
+
+  defp lower_sequence([only], _origin, view, opts, acc, nid) do
     {ast, acc, nid} = lower(only, view, opts, acc, nid)
     {wrap_splice(attach_eoe(ast, only, view, opts)), acc, nid}
   end
 
-  defp lower_block(children, view, opts, acc, nid) do
-    {asts, acc, nid} = lower_stmts(children, view, opts, acc, nid)
-    {{:__block__, [], asts}, acc, nid}
-  end
+  defp lower_sequence(children, origin, view, opts, acc, nid),
+    do: wrap_block(lower_stmts(children, view, opts, acc, nid), origin)
 
   # Like `lower_each`, but attaches `end_of_expression` to each statement (token_metadata).
   defp lower_stmts(children, view, opts, acc, nid) do
@@ -1957,18 +1977,20 @@ defmodule Toxic2.Lower do
 
   defp maybe_empty_paren_warn(_ast, _cst, _opts, acc, nid), do: {acc, nid}
 
-  # Empty parens. `()` is Elixir's `empty_paren` → `{:__block__, [parens: …], []}`; `(;)` is the
-  # `open_paren ';' close_paren` rule → `{:__block__, [closing: …, line, column], []}`. Both lower to
-  # an empty block here; the parser's `has_semicolon` flag tells them apart (only meaningful under
-  # token_metadata; otherwise the empty block stays bare, matching `()` no-tm).
+  # Both empty-paren productions carry positions in Elixir 1.21. The semicolon form
+  # attaches the closing delimiter directly, while empty parens use the :parens key.
   defp add_parens_meta({:__block__, _meta, []}, [], cst, opts) do
     with true <- tm?(opts),
          {sl, sc, el, ec} <- cspan(cst) do
-      closing = [line: el, column: ec - 1]
+      location = [line: sl, column: sc]
+      delimiters = [{:closing, [line: el, column: ec - 1]} | location]
 
-      if CST.has_semicolon?(cst),
-        do: {:__block__, [closing: closing, line: sl, column: sc], []},
-        else: {:__block__, [parens: [closing: closing, line: sl, column: sc]], []}
+      if CST.has_semicolon?(cst) do
+        {:__block__, delimiters, []}
+      else
+        origin = if @elixir_1_21, do: location, else: []
+        {:__block__, [{:parens, delimiters} | origin], []}
+      end
     else
       _ -> {:__block__, [], []}
     end
@@ -1979,9 +2001,7 @@ defmodule Toxic2.Lower do
   # prepends another entry (`((a))` → two), outermost first. Multi-statement parens are a block and
   # carry `closing:` instead (handled as a node), so only the single-child case attaches `parens:`.
   # A MULTI-statement parenthesised group lowers to a `__block__` that corresponds to real `(`…`)`
-  # delimiters; unlike the implicit top-level block it carries `closing:` (the `)`) and a
-  # `line:`/`column:` anchor at the `(`. (A single-expression `__block__` here is the synthetic
-  # `(not x)` negation wrapper — Elixir leaves that one anchorless, so it must NOT match.)
+  # delimiters and carries `closing:` (the closing paren) and the position of the opening paren.
   defp add_parens_meta({:__block__, meta, stmts}, [_, _ | _], cst, opts) do
     parens_block(meta, stmts, cst, opts)
   end
@@ -1996,11 +2016,11 @@ defmodule Toxic2.Lower do
        ),
        do: parens_block(meta, stmts, cst, opts)
 
-  # `(not x)` / `(! x)` is `wrap_paren_negation`'s synthetic `__block__` (empty meta, a single unary
-  # node) — Elixir leaves it anchorless, so it gets NO `parens:` entry.
-  defp add_parens_meta({:__block__, [], [{op, _, [_]}]} = ast, [_single], _cst, _opts)
-       when op in [:not, :!],
-       do: ast
+  # A parenthesized negation lowers to a block with its own delimiters in Elixir 1.21.
+  defp add_parens_meta({:__block__, [], [{op, _, [_]}] = stmts} = ast, [_single], cst, opts)
+       when op in [:not, :!] do
+    if @elixir_1_21, do: parens_block([], stmts, cst, opts), else: ast
+  end
 
   # Any other single-expression parenthesised group records `parens: [line, column, closing: …]` on
   # the inner node's meta (each nesting layer prepends one; `((a))` → two, outermost first). This
@@ -2045,18 +2065,20 @@ defmodule Toxic2.Lower do
   defp strip_empty_paren_head(pats), do: pats
 
   defp lower_binary([lhs, op_leaf, rhs], view, opts, acc, nid) do
-    cond do
-      op_atom(op_leaf, view) == :in and negation_unary?(lhs, view) ->
-        lower_deprecated_not_in(lhs, op_leaf, rhs, view, opts, acc, nid)
-
-      op_atom(op_leaf, view) == :"//" ->
+    case op_atom(op_leaf, view) do
+      :"//" ->
         lower_slash_slash(lhs, op_leaf, rhs, view, opts, acc, nid)
 
-      true ->
+      op ->
         {l, acc, nid} = lower(lhs, view, opts, acc, nid)
         {r, acc, nid} = lower(rhs, view, opts, acc, nid)
-        meta = Enum.concat(op_newlines(lhs, op_leaf, rhs, view, opts), op_meta(op_leaf, view))
-        {{op_atom(op_leaf, view), meta, [l, r]}, acc, nid}
+
+        if op == :in and prefix_negation?(l, lhs) do
+          lower_deprecated_not_in(l, op_leaf, r, view, acc, nid)
+        else
+          meta = Enum.concat(op_newlines(lhs, op_leaf, rhs, view, opts), op_meta(op_leaf, view))
+          {{op, meta, [l, r]}, acc, nid}
+        end
     end
   end
 
@@ -2131,40 +2153,24 @@ defmodule Toxic2.Lower do
     end
   end
 
-  # `not a in b` (an `in` whose LHS is a bare unary `not`) is the deprecated spelling of
-  # `not(a in b)`. Rewrite it here (P5) and emit a deprecation `:warning`. `(not a) in b`
-  # (parenthesized) is a `:paren` lhs, so it is not matched and keeps its literal meaning.
-  defp lower_deprecated_not_in(
-         {:node, :unary_op, _sp, [neg_leaf, operand], _f, _d},
-         op_leaf,
-         rhs,
-         view,
-         opts,
-         acc,
-         nid
-       ) do
-    neg = tv(view, ctoki(neg_leaf))
-    {o, acc, nid} = lower(operand, view, opts, acc, nid)
-    {r, acc, nid} = lower(rhs, view, opts, acc, nid)
+  # Move a prefix negation outside membership. A prefix already moved by an earlier
+  # membership operation continues to wrap the chain. Fused not-in and parenthesized
+  # negations have their own CST nodes and keep their grouping.
+  defp prefix_negation?({neg, _, [_]}, {:node, kind, _, _, _, _})
+       when neg in [:not, :!] and kind in [:unary_op, :binary_op],
+       do: true
+
+  defp prefix_negation?(_ast, _lhs), do: false
+
+  defp lower_deprecated_not_in({neg, meta, [left]}, op_leaf, right, view, acc, nid) do
     span = tspan(view, ctoki(op_leaf)) || {1, 1, 1, 1}
 
     {_id, acc, nid} =
       Diagnostics.emit(acc, nid, :lowerer, :warning, :deprecated_not_in, span, %{})
 
-    # `not x in y` (deprecated): since Elixir 1.20 the outer `not`/`!` keeps its OWN meta (the
-    # `not`/`!` token), while the inner `in` is anchored at the `in` operator. Upstream's
-    # rearrange_uop keeps these UNCONDITIONALLY (line always, column per `columns:`) — not only
-    # under token_metadata (K9), like every neighbouring operator lowering.
-    {{neg, op_meta(neg_leaf, view), [{:in, op_meta(op_leaf, view), [o, r]}]}, acc, nid}
+    meta = Keyword.delete(meta, :range)
+    {{neg, meta, [{:in, op_meta(op_leaf, view), [left, right]}]}, acc, nid}
   end
-
-  # `not a in b` / `!a in b` — a bare `not`/`!` left of `in` is the membership-negation form
-  # `not(a in b)` / `!(a in b)` (`not` binds looser than `in` here). Parenthesising the operand
-  # (`(not a) in b`) gives a `:paren` lhs, which is not matched, so it keeps its literal meaning.
-  defp negation_unary?({:node, :unary_op, _sp, [op_leaf, _operand], _f, _d}, view),
-    do: tv(view, ctoki(op_leaf)) in [:not, :!]
-
-  defp negation_unary?(_lhs, _view), do: false
 
   defp lower_unary([op_leaf, operand], view, opts, acc, nid) do
     {o, acc, nid} = lower(operand, view, opts, acc, nid)
@@ -2727,19 +2733,11 @@ defmodule Toxic2.Lower do
     {{key, b}, acc, nid}
   end
 
-  # Since Elixir 1.20 the `do` section's body block is anchored at the `do` token
-  # (`build_stab(.., meta_from_token(do))`): a multi-statement / empty body's `__block__` carries
-  # `[line, column]` of `do`, and a single-expression body carries `parens: [line, column]`. Other
-  # sections (`else`/`catch`/…) pass `[]`. Token-metadata only; non-tm meta is normalized away.
+  # Elixir 1.21 anchors all do/end sections at their own label.
   defp section_block_meta(label_leaf, view, opts) do
     idx = ctoki(label_leaf)
 
-    if tm?(opts) and tk(view, idx) == :do do
-      {l, c, _, _} = tspan(view, idx)
-      [line: l, column: c]
-    else
-      []
-    end
+    if tm?(opts) and (@elixir_1_21 or tk(view, idx) == :do), do: tmeta(view, idx), else: []
   end
 
   # The `do:`/`else:`/`rescue:`/… key of a do-block. It is a literal atom too, so under a literal
@@ -2783,31 +2781,22 @@ defmodule Toxic2.Lower do
         # A sole arity-one splice takes the block meta ON the `__block__` wrapper (upstream
         # `build_block`'s splice case receives BlockMeta directly); everything else gets the
         # single-expression `parens:` treatment.
-        case wrap_splice(attach_eoe(ast, one, view, opts), block_meta) do
-          {:__block__, ^block_meta, [{:unquote_splicing, _, [_]}]} = wrapped ->
-            {wrapped, acc, nid}
-
-          other ->
-            {section_parens(other, block_meta), acc, nid}
-        end
+        {section_expression(attach_eoe(ast, one, view, opts), block_meta), acc, nid}
 
       many ->
-        {{:__block__, _m, asts}, acc, nid} = wrap_block(lower_stmts(many, view, opts, acc, nid))
-        {{:__block__, block_meta, asts}, acc, nid}
+        wrap_block(lower_stmts(many, view, opts, acc, nid), block_meta)
     end
   end
 
-  # A single-expression `do` body carries `parens: <do-token meta>` (Elixir 1.20). Only an expr that
-  # already has a metadata list (a `{op, meta, args}` 3-tuple) takes it — a bare literal does not.
-  defp section_parens(ast, []), do: ast
+  defp section_expression({:unquote_splicing, _, [_]} = ast, meta), do: wrap_splice(ast, meta)
 
-  defp section_parens({op, meta, args}, block_meta) when is_list(meta),
-    do: {op, [{:parens, block_meta} | meta], args}
+  # Elixir 1.20 used the do token's position as parens metadata on a single-expression body.
+  defp section_expression({op, meta, args} = ast, [_ | _] = block_meta) when is_list(meta) do
+    if @elixir_1_21, do: ast, else: {op, [{:parens, block_meta} | meta], args}
+  end
 
-  defp section_parens(ast, _block_meta), do: ast
+  defp section_expression(ast, _block_meta), do: ast
 
-  # `<<...>>` => `{:<<>>, [], elems}` (segments incl. `::` are ordinary expressions).
-  # Trailing keyword pairs collapse into one keyword-list element (`<<a, k: 1>>` => `[a, [k: 1]]`).
   defp lower_bitstring(children, view, opts, acc, nid) do
     {asts, acc, nid} = lower_args(children, view, opts, acc, nid)
     {{:<<>>, [], asts}, acc, nid}
@@ -2988,10 +2977,9 @@ defmodule Toxic2.Lower do
             {nil_ast, acc, nid}
 
           rest ->
-            {{:__block__, _m, asts}, acc, nid} =
-              wrap_block(lower_stmts(rest, view, opts, acc, nid))
-
-            {{:__block__, [], [nil_ast | asts]}, acc, nid}
+            {asts, acc, nid} = lower_stmts(rest, view, opts, acc, nid)
+            origin = stab_body_meta(args_node, body_node, view, opts)
+            {{:__block__, origin, [nil_ast | asts]}, acc, nid}
         end
 
       [one] ->
@@ -2999,7 +2987,8 @@ defmodule Toxic2.Lower do
         {wrap_splice(attach_eoe(ast, one, view, opts)), acc, nid}
 
       many ->
-        wrap_block(lower_stmts(many, view, opts, acc, nid))
+        origin = stab_body_meta(args_node, body_node, view, opts)
+        wrap_block(lower_stmts(many, view, opts, acc, nid), origin)
     end
   end
 
@@ -3044,7 +3033,11 @@ defmodule Toxic2.Lower do
     end
   end
 
-  defp wrap_block({asts, acc, nid}), do: {{:__block__, [], asts}, acc, nid}
+  defp stab_body_meta(args_node, body_node, view, opts) do
+    if @elixir_1_21 and tm?(opts), do: arrow_anchor(args_node, body_node, view, opts), else: []
+  end
+
+  defp wrap_block({asts, acc, nid}, meta), do: {{:__block__, meta, asts}, acc, nid}
 
   # `unquote_splicing(x)` as the SOLE statement of a block / paren / clause body is wrapped in a
   # `__block__` (it is only valid in a list/block context) — `(unquote_splicing(x))` => `{:__block__,
@@ -3062,6 +3055,7 @@ defmodule Toxic2.Lower do
     {l, acc, nid} = lower(lhs, view, opts, acc, nid)
     {r, acc, nid} = lower(rhs, view, opts, acc, nid)
     {not_m, in_m} = not_in_meta(lhs, rhs, view, opts)
+    not_m = if @elixir_1_21, do: [{:not_in, true} | not_m], else: not_m
     {{:not, not_m, [{:in, in_m, [l, r]}]}, acc, nid}
   end
 
@@ -3072,16 +3066,12 @@ defmodule Toxic2.Lower do
   defp not_in_meta(lhs, rhs, view, opts) do
     with {_, _, lel, lec} <- child_span(lhs, view),
          {rsl, _, _, _} <- child_span(rhs, view),
-         [line: nl, column: nc] = not_m <- scan_op(opts, lel, lec, "not", rsl) do
-      # Upstream records the newline(s) BEFORE the fused `not` (`x\nnot in y` =>
-      # `{:not, [newlines: 1, …]}`, from the tokenizer's previous_was_eol) — comment-aware.
-      not_m =
-        case gap_newlines(opts, lel, lec) do
-          n when n > 0 -> [{:newlines, n} | not_m]
-          _ -> not_m
-        end
-
-      {not_m, scan_op(opts, nl, nc + 3, "in", rsl)}
+         [line: nl, column: nc] = not_m <- scan_op(opts, lel, lec, "not", rsl),
+         [line: il, column: ic] = in_m <- scan_op(opts, nl, nc + 3, "in", rsl) do
+      after_n = gap_newlines(opts, il, ic + 2)
+      newlines = if after_n > 0, do: after_n, else: gap_newlines(opts, lel, lec)
+      not_m = if newlines > 0, do: [{:newlines, newlines} | not_m], else: not_m
+      {not_m, in_m}
     else
       _ -> {[], []}
     end
